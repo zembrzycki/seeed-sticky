@@ -2,6 +2,10 @@
 
 ESPHome bedroom remote for a Seeed Studio reTerminal Sticky (ESP32-S3R8, 3.97" 800x480 SSD1677 e-paper, GT911 touch, portrait). Archived snapshot.
 
+<p align="center"><img src="mockup.svg" alt="Screen mockup: lamp, blinds, thermostat and music controls" width="360"></p>
+
+*Mockup of the 480x800 portrait screen, drawn from the display lambda's coordinates (lamp off, blinds closed, music playing). The real panel is black and white e-paper.*
+
 ## Files
 - `sticky-bedroom.yaml` - the whole config (substitutions at the top)
 - `secrets.yaml.example` - secret names the config expects (`wifi_ssid`, `wifi_password`, `api_key`, `ap_password`)
