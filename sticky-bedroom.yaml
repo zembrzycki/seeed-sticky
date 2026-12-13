@@ -1,0 +1,907 @@
+# =============================================================================
+#  reTerminal Sticky - Bedroom Remote (ESPHome 2026.9+)
+#  Seeed Studio reTerminal Sticky: ESP32-S3R8, 3.97" 800x480 SSD1677 e-paper
+#
+#  Portrait UI, 480 x 800 logical pixels:
+#    Lamp toggle | Blinds [v][ ][^] | Thermostat [^] setpoint [v] | Music player
+#  Deep sleep after ${sleep_timeout} of no touches. Wake with the Power/AI
+#  button (the one that also refreshes the screen). Up and Down are left
+#  unwired, reserved for future use. The e-paper keeps showing the last
+#  screen while asleep.
+#
+#  Needs secrets.yaml: wifi_ssid, wifi_password, api_key, ota_password, ap_password
+#  Home Assistant: ESPHome integration > device > Configure > enable
+#  "Allow the device to perform Home Assistant actions".
+# =============================================================================
+
+substitutions:
+  # ---- Device identity -------------------------------------------------------
+  device_name: sticky-bedroom
+  device_friendly_name: Sticky Bedroom
+  room_name: BEDROOM
+
+  # ---- Home Assistant entities (looked up on your instance) ------------------
+  light_entity: light.bedroom_lamp
+  cover_entity: cover.somfy_bedroom
+  climate_entity: climate.thermostat
+  media_entity: media_player.bedroom
+
+  # ---- Thermostat limits (from the climate entity's attributes) --------------
+  temp_min: "65"
+  temp_max: "80"
+  temp_step: "1"
+  temp_unit: F
+
+  # ---- Music -----------------------------------------------------------------
+  volume_step: "5"                             # percent per tap
+
+  # ---- Power and timing ------------------------------------------------------
+  sleep_timeout: 5min                          # idle time before deep sleep
+  setpoint_send_delay: 1200ms                  # wait after the last chevron tap before sending
+  refresh_settle: 6s                           # fixed margin for the ASLEEP banner to finish drawing before power cuts
+  full_refresh_every: "10"                     # full (flashing) refresh every N updates
+  beep_enabled: "true"                         # click on every touch
+  refresh_min_gap_ms: "8000"                   # min time between real screen refreshes - e-paper full refresh takes several seconds, direct/unthrottled update() calls from multiple triggers landing close together is what "Display already in state X" in the logs means
+
+  # ---- Orientation (calibrate on first flash, see notes at bottom) -----------
+  display_rotation: "90"                       # 90 or 270
+  touch_swap_xy: "false"                       # sensor's native axes already match our portrait layout - no swap needed
+  touch_mirror_x: "false"
+  touch_mirror_y: "true"                       # Y is inverted (top corners read near max, bottom near 0) - derived from four-corner test data
+  touch_debug: "true"                          # log touch coordinates; set "false" once calibrated
+
+# -----------------------------------------------------------------------------
+#  Core
+# -----------------------------------------------------------------------------
+esphome:
+  name: ${device_name}
+  friendly_name: ${device_friendly_name}
+  on_boot:
+    # Power latch (74AHC1G79): D = GPIO45 high, then a rising edge on GPIO46.
+    # Without this the rail drops when the power button is released.
+    - priority: 790
+      then:
+        - output.turn_on: pwr_hold
+        - lambda: 'delay(5);'
+        - output.turn_on: pwr_lock
+        - lambda: 'delay(5);'
+        - output.turn_off: pwr_lock
+    - priority: -100
+      then:
+        - lambda: |-
+            const char *cause = "OTHER";
+            switch (esp_sleep_get_wakeup_cause()) {
+              case ESP_SLEEP_WAKEUP_EXT0:   cause = "EXT0 (power button)"; break;
+              case ESP_SLEEP_WAKEUP_TIMER:  cause = "TIMER"; break;
+              case ESP_SLEEP_WAKEUP_UNDEFINED: cause = "COLD BOOT / USB / reset"; break;
+              default: break;
+            }
+            ESP_LOGI("wake", "Boot reason: %s", cause);
+        - component.update: battery_pct
+        - script.execute: inactivity_timer
+        - lambda: 'id(ui_version)++;'
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB            # chip has 32MB; ESPHome only allows >16MB with experimental IDF flags
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: INFO
+  hardware_uart: UART0
+
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s
+  on_client_connected:
+    - delay: 500ms
+    - lambda: 'id(ui_version)++;'
+    # HA pushes its initial attribute values a moment after it connects; a
+    # second redraw guarantees the screen ends up showing them.
+    - delay: 10s
+    - lambda: 'id(ui_version)++;'
+
+ota:
+  - platform: esphome
+    encryption:
+      key: !secret api_key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  power_save_mode: light
+  # Static IP shaves 1-2 s off every wake. Uncomment and edit:
+  # manual_ip:
+  #   static_ip: 192.168.1.60
+  #   gateway: 192.168.1.1
+  #   subnet: 255.255.255.0
+  ap:
+    ssid: "Sticky-Bedroom-Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+deep_sleep:
+  id: sticky_sleep
+  wakeup_pin:
+    number: GPIO4    # Power/AI button - the wake / screen-refresh button
+    mode: INPUT_PULLUP
+    inverted: true
+    allow_other_uses: true    # also read live as a binary_sensor below
+  # Single-pin wakeup_pin (ext0), not esp32_ext1_wakeup: with only GPIO4 as a
+  # wake source, this is the simpler native path, and ESPHome configures the
+  # sleep-time pull-up itself (gpio_sleep_set_pull_mode) because it's a real
+  # GPIOPin with mode.pullup set - no manual rtc_gpio_pullup_en() call and no
+  # companion header file needed. GPIO5 (Up) and GPIO6 (Down) are still
+  # intentionally not wired as wake sources - reserved for future use.
+
+# -----------------------------------------------------------------------------
+#  State
+# -----------------------------------------------------------------------------
+globals:
+  - id: sleeping
+    type: bool
+    initial_value: "false"
+  - id: ui_version          # bumped by every trigger; interval below is the
+    type: uint32_t          # ONLY thing that actually calls component.update -
+    initial_value: "1"      # this is what coalesces near-simultaneous triggers
+  - id: drawn_version       # into a single real refresh instead of each firing
+    type: uint32_t          # its own overlapping component.update() call
+    initial_value: "0"
+  - id: last_draw_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: target_temp
+    type: float
+    initial_value: "NAN"
+  - id: temp_pending
+    type: bool
+    initial_value: "false"
+  - id: target_vol          # percent
+    type: float
+    initial_value: "NAN"
+  - id: vol_pending
+    type: bool
+    initial_value: "false"
+
+# -----------------------------------------------------------------------------
+#  Hardware buses and power rails (pins from Seeed's Sticky hardware overview)
+# -----------------------------------------------------------------------------
+spi:
+  clk_pin: GPIO13
+  mosi_pin: GPIO14
+
+i2c:
+  - id: bus_sensors            # SHT40, LSM6DS3, PCF8563 RTC, BQ27220 fuel gauge
+    sda: GPIO1
+    scl: GPIO0
+    frequency: 400kHz
+    scan: false
+  - id: bus_touch              # GT911 only
+    sda: GPIO3
+    scl: GPIO2
+    frequency: 400kHz
+    scan: false
+
+i2c_device:
+  - id: fuel_gauge
+    i2c_id: bus_sensors
+    address: 0x55
+
+output:
+  - platform: gpio
+    id: pwr_hold
+    pin: GPIO45
+  - platform: gpio
+    id: pwr_lock
+    pin: GPIO46
+  - platform: ledc
+    id: buzzer_out
+    pin: GPIO48
+
+rtttl:
+  output: buzzer_out
+
+# Up and Down are reserved for future use - not wired to anything yet.
+# Uncomment and give them an action when you're ready:
+# binary_sensor:
+#   - platform: gpio
+#     name: "Up Button"
+#     pin:
+#       number: GPIO5
+#       mode: INPUT_PULLUP
+#       inverted: true
+#   - platform: gpio
+#     name: "Down Button"
+#     pin:
+#       number: GPIO6
+#       mode: INPUT_PULLUP
+#       inverted: true
+
+switch:
+  # GT911 supply rail, must be on before the touch controller initialises
+  - platform: gpio
+    name: "Touch Panel Power"
+    id: touch_power
+    pin: GPIO42
+    restore_mode: ALWAYS_ON
+    internal: true
+  # Flip on from Home Assistant to keep the Sticky awake for OTA or debugging
+  - platform: template
+    name: "Stay Awake"
+    id: stay_awake
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+    on_turn_off:
+      - script.execute: inactivity_timer
+
+# -----------------------------------------------------------------------------
+#  Home Assistant state (read-only mirrors)
+# -----------------------------------------------------------------------------
+text_sensor:
+  - platform: homeassistant
+    id: ha_lamp
+    entity_id: ${light_entity}
+    internal: true
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_blinds
+    entity_id: ${cover_entity}
+    internal: true
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_hvac_mode
+    entity_id: ${climate_entity}
+    internal: true
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_hvac_action
+    entity_id: ${climate_entity}
+    attribute: hvac_action
+    internal: true
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_media_state
+    entity_id: ${media_entity}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("ha", "media state = '%s'", x.c_str());
+            id(ui_version)++;
+  - platform: homeassistant
+    id: ha_media_title
+    entity_id: ${media_entity}
+    attribute: media_title
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("ha", "media_title = '%s'", x.c_str());
+            id(ui_version)++;
+  - platform: homeassistant
+    id: ha_media_artist
+    entity_id: ${media_entity}
+    attribute: media_artist
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("ha", "media_artist = '%s'", x.c_str());
+            id(ui_version)++;
+
+sensor:
+  - platform: homeassistant
+    id: ha_target_temp
+    entity_id: ${climate_entity}
+    attribute: temperature
+    internal: true
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return !id(temp_pending);'
+            then:
+              - lambda: 'id(target_temp) = x;'
+              - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_current_temp
+    entity_id: ${climate_entity}
+    attribute: current_temperature
+    internal: true
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+  - platform: homeassistant
+    id: ha_volume
+    entity_id: ${media_entity}
+    attribute: volume_level
+    internal: true
+    on_value:
+      then:
+        - lambda: 'ESP_LOGI("ha", "volume_level = %.2f (pending=%d)", x, (int) id(vol_pending));'
+        - if:
+            condition:
+              lambda: 'return !id(vol_pending);'
+            then:
+              - lambda: 'id(target_vol) = x * 100.0f;'
+              - lambda: 'id(ui_version)++;'
+
+  # BQ27220 StateOfCharge: command 0x2C/0x2D (TI SLUUBD4A 3.21), 0-100 in the low byte
+  - platform: template
+    name: "Battery"
+    id: battery_pct
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (auto soc = id(fuel_gauge).read_byte(0x2C)) {
+        return (float) *soc;
+      }
+      return NAN;
+    filters:
+      - delta: 1.0
+    on_value:
+      then:
+        - lambda: 'id(ui_version)++;'
+
+# -----------------------------------------------------------------------------
+#  Scripts
+# -----------------------------------------------------------------------------
+script:
+  # Any touch restarts this. If it runs out, the Sticky goes to sleep.
+  - id: inactivity_timer
+    mode: restart
+    then:
+      - delay: ${sleep_timeout}
+      - if:
+          condition:
+            switch.is_off: stay_awake
+          then:
+            - script.execute: go_to_sleep
+
+  # Redraw with the ASLEEP banner, wait until the coalescing interval below
+  # has actually drawn it (not just requested it), THEN give the panel a
+  # settling margin before cutting power. Every update() ends with the
+  # epaper controller powering itself off as the last step of its own
+  # state machine (see epaper_spi.cpp), so there's nothing else to
+  # explicitly put to sleep here.
+  - id: go_to_sleep
+    mode: single
+    then:
+      - lambda: |-
+          id(sleeping) = true;
+          id(ui_version)++;
+      - wait_until:
+          condition:
+            lambda: 'return id(drawn_version) == id(ui_version);'
+          timeout: 15s
+      - delay: ${refresh_settle}
+      - deep_sleep.enter: sticky_sleep
+
+  - id: user_activity
+    mode: restart
+    then:
+      - script.execute: inactivity_timer
+      - script.execute: beep
+
+  - id: beep
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return ${beep_enabled};'
+          then:
+            - rtttl.play: 'tap:d=32,o=7,b=250:e'
+
+  # Debounced: waits for the last chevron tap, then sends one service call
+  - id: send_setpoint
+    mode: restart
+    then:
+      - delay: ${setpoint_send_delay}
+      - homeassistant.action:
+          action: climate.set_temperature
+          data:
+            entity_id: ${climate_entity}
+            temperature: !lambda |-
+              char b[12];
+              snprintf(b, sizeof(b), "%.0f", id(target_temp));
+              return std::string(b);
+      - lambda: 'id(temp_pending) = false;'
+
+  - id: send_volume
+    mode: restart
+    then:
+      - delay: 500ms
+      - homeassistant.action:
+          action: media_player.volume_set
+          data:
+            entity_id: ${media_entity}
+            volume_level: !lambda |-
+              char b[12];
+              snprintf(b, sizeof(b), "%.2f", id(target_vol) / 100.0f);
+              return std::string(b);
+      - lambda: 'id(vol_pending) = false;'
+
+# -----------------------------------------------------------------------------
+#  Fonts (downloaded from Google Fonts at compile time)
+# -----------------------------------------------------------------------------
+font:
+  - file: "gfonts://Inter@700"
+    id: f_title
+    size: 34
+    glyphs: " !\"#%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz°·’…ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜàáâãäåçèéêëìíîïñòóôõöùúûüß"
+  - file: "gfonts://Inter@700"
+    id: f_label
+    size: 26
+    glyphs: " !\"#%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz°·’…ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜàáâãäåçèéêëìíîïñòóôõöùúûüß"
+  - file: "gfonts://Inter@600"
+    id: f_body
+    size: 22
+    glyphs: " !\"#%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz°·’…ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜàáâãäåçèéêëìíîïñòóôõöùúûüß"
+  - file: "gfonts://Inter@700"
+    id: f_temp
+    size: 44          # sized to fit inside a 140px-wide card
+    glyphs: "0123456789-°FC"
+
+# -----------------------------------------------------------------------------
+#  Display: portrait 480 x 800
+#  Layout grid (y ranges), touch regions below must match:
+#    header 0-62 | lamp 76-192 | blinds 232-320 | thermostat 360-448 | music 700-788
+# -----------------------------------------------------------------------------
+display:
+  - platform: epaper_spi
+    id: epaper_display
+    model: Seeed-reTerminal-Sticky     # supplies size, CS15/DC16/RST17/BUSY18/EN47, mirror_x
+    rotation: ${display_rotation}
+    update_interval: never
+    full_update_every: ${full_refresh_every}
+    lambda: |-
+      id(drawn_version) = id(ui_version);
+      id(last_draw_ms) = millis();
+      ESP_LOGI("draw", "ver=%u title='%s' vol=%.0f state=%s api=%d",
+               (unsigned) id(ui_version),
+               id(ha_media_title).has_state() ? id(ha_media_title).state.c_str() : "<none>",
+               id(target_vol),
+               id(ha_media_state).has_state() ? id(ha_media_state).state.c_str() : "<none>",
+               (int) api::global_api_server->is_connected());
+
+      const Color INK = Color(0, 0, 0);
+      const Color PAPER = Color(255, 255, 255);
+      it.fill(PAPER);
+
+      // ---------------- drawing helpers ----------------
+      auto rrect = [&](int x, int y, int w, int h, int r, Color c) {
+        it.filled_rectangle(x + r, y, w - 2 * r, h, c);
+        it.filled_rectangle(x, y + r, w, h - 2 * r, c);
+        it.filled_circle(x + r, y + r, r, c);
+        it.filled_circle(x + w - r - 1, y + r, r, c);
+        it.filled_circle(x + r, y + h - r - 1, r, c);
+        it.filled_circle(x + w - r - 1, y + h - r - 1, r, c);
+      };
+      // Outlined button; inv = solid black (active)
+      auto card = [&](int x, int y, int w, int h, bool inv) {
+        rrect(x, y, w, h, 14, INK);
+        if (!inv) rrect(x + 3, y + 3, w - 6, h - 6, 11, PAPER);
+      };
+      auto tline = [&](int x1, int y1, int x2, int y2, Color c) {
+        it.line(x1, y1, x2, y2, c);
+        it.line(x1 + 1, y1, x2 + 1, y2, c);
+        it.line(x1, y1 + 1, x2, y2 + 1, c);
+      };
+      // dir: -1 = up (^), +1 = down (v)
+      auto chevron = [&](int cx, int cy, int s, int dir, Color c) {
+        for (int t = -3; t <= 3; t++) {
+          it.line(cx - s, cy - dir * s / 2 + t, cx, cy + dir * s / 2 + t, c);
+          it.line(cx, cy + dir * s / 2 + t, cx + s, cy - dir * s / 2 + t, c);
+        }
+      };
+      auto upper = [](std::string s) {
+        for (auto &ch : s) ch = toupper((unsigned char) ch);
+        return s;
+      };
+      // Shorten text with "..." until it fits max_w pixels (UTF-8 safe)
+      auto fit = [&](std::string s, auto *f, int max_w) -> std::string {
+        int x1, y1, w, h;
+        it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+        if (w <= max_w) return s;
+        while (!s.empty()) {
+          unsigned char c;
+          do { c = s.back(); s.pop_back(); } while (!s.empty() && (c & 0xC0) == 0x80);
+          std::string t = s + "...";
+          it.get_text_bounds(0, 0, t.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+          if (w <= max_w) return t;
+        }
+        return std::string("");
+      };
+
+      // ---------------- state snapshot ----------------
+      bool lamp_known = id(ha_lamp).has_state() && id(ha_lamp).state != "unavailable";
+      bool lamp_on = id(ha_lamp).has_state() && id(ha_lamp).state == "on";
+      std::string blinds = id(ha_blinds).has_state() ? id(ha_blinds).state : "unknown";
+      std::string hvac = id(ha_hvac_action).has_state() ? id(ha_hvac_action).state
+                       : (id(ha_hvac_mode).has_state() ? id(ha_hvac_mode).state : "unknown");
+      std::string mstate = id(ha_media_state).has_state() ? id(ha_media_state).state : "unknown";
+      bool playing = (mstate == "playing");
+      std::string mtitle = id(ha_media_title).has_state() ? id(ha_media_title).state : "";
+      std::string martist = id(ha_media_artist).has_state() ? id(ha_media_artist).state : "";
+      char buf[80];
+
+      // ---------------- header ----------------
+      if (id(sleeping)) {
+        it.filled_rectangle(0, 0, 480, 62, INK);
+        it.print(240, 31, id(f_body), PAPER, TextAlign::CENTER, "ASLEEP - PRESS POWER TO WAKE");
+      } else {
+        it.print(16, 31, id(f_title), INK, TextAlign::CENTER_LEFT, "${room_name}");
+        if (!api::global_api_server->is_connected()) {
+          it.print(200, 31, id(f_body), INK, TextAlign::CENTER_LEFT, "NO HA");
+        }
+        if (id(battery_pct).has_state() && !std::isnan(id(battery_pct).state)) {
+          int pct = (int) id(battery_pct).state;
+          if (pct > 100) pct = 100;
+          if (pct < 0) pct = 0;
+          it.rectangle(340, 21, 42, 20, INK);
+          it.rectangle(341, 22, 40, 18, INK);
+          it.filled_rectangle(382, 27, 4, 8, INK);
+          it.filled_rectangle(343, 24, (36 * pct) / 100, 14, INK);
+          snprintf(buf, sizeof(buf), "%d%%", pct);
+          it.print(464, 31, id(f_body), INK, TextAlign::CENTER_RIGHT, buf);
+        }
+        it.filled_rectangle(16, 60, 448, 3, INK);
+      }
+
+      // ---------------- lamp ----------------
+      {
+        card(16, 76, 448, 116, lamp_on);
+        Color fg = lamp_on ? PAPER : INK;
+        int cx = 76, cy = 124;   // bulb centre
+        if (lamp_on) {
+          it.filled_circle(cx, cy, 24, fg);
+          tline(cx, cy - 32, cx, cy - 40, fg);
+          tline(cx - 23, cy - 23, cx - 29, cy - 29, fg);
+          tline(cx + 23, cy - 23, cx + 29, cy - 29, fg);
+          tline(cx - 32, cy, cx - 40, cy, fg);
+          tline(cx + 32, cy, cx + 40, cy, fg);
+        } else {
+          it.filled_circle(cx, cy, 24, fg);
+          it.filled_circle(cx, cy, 20, PAPER);
+        }
+        it.filled_rectangle(cx - 12, cy + 26, 24, 6, fg);
+        it.filled_rectangle(cx - 8, cy + 34, 16, 5, fg);
+        it.print(140, 110, id(f_title), fg, TextAlign::CENTER_LEFT, "Lamp");
+        it.print(140, 148, id(f_body), fg, TextAlign::CENTER_LEFT,
+                 lamp_known ? (lamp_on ? "ON" : "OFF") : "UNAVAILABLE");
+      }
+
+      // ---------------- blinds ----------------
+      {
+        snprintf(buf, sizeof(buf), "BLINDS  ·  %s", upper(blinds).c_str());
+        it.print(20, 216, id(f_body), INK, TextAlign::CENTER_LEFT, buf);
+        bool closing = (blinds == "closing");
+        bool opening = (blinds == "opening");
+        card(16, 232, 140, 88, closing);
+        card(170, 232, 140, 88, false);
+        card(324, 232, 140, 88, opening);
+        chevron(86, 276, 30, +1, closing ? PAPER : INK);
+        it.filled_rectangle(224, 260, 32, 32, INK);
+        chevron(394, 276, 30, -1, opening ? PAPER : INK);
+      }
+
+      // ---------------- thermostat (same [v][ ][^] layout as blinds) ----------------
+      {
+        if (id(ha_current_temp).has_state() && !std::isnan(id(ha_current_temp).state)) {
+          snprintf(buf, sizeof(buf), "THERMOSTAT  ·  %s  ·  NOW %.0f°", upper(hvac).c_str(),
+                   id(ha_current_temp).state);
+        } else {
+          snprintf(buf, sizeof(buf), "THERMOSTAT  ·  %s", upper(hvac).c_str());
+        }
+        it.print(20, 344, id(f_body), INK, TextAlign::CENTER_LEFT, buf);
+        card(16, 360, 140, 88, false);
+        card(170, 360, 140, 88, false);
+        card(324, 360, 140, 88, false);
+        chevron(86, 404, 30, +1, INK);   // temp down, left card
+        chevron(394, 404, 30, -1, INK);  // temp up, right card
+        if (std::isnan(id(target_temp))) {
+          it.print(240, 404, id(f_temp), INK, TextAlign::CENTER, "--");
+        } else {
+          snprintf(buf, sizeof(buf), "%.0f°${temp_unit}", id(target_temp));
+          it.print(240, 404, id(f_temp), INK, TextAlign::CENTER, buf);
+        }
+      }
+
+      // ---------------- music ----------------
+      {
+        snprintf(buf, sizeof(buf), "MUSIC  ·  %s", upper(mstate).c_str());
+        it.print(20, 612, id(f_body), INK, TextAlign::CENTER_LEFT, buf);
+        if (std::isnan(id(target_vol))) {
+          snprintf(buf, sizeof(buf), "VOL --");
+        } else {
+          snprintf(buf, sizeof(buf), "VOL %.0f%%", id(target_vol));
+        }
+        it.print(460, 612, id(f_body), INK, TextAlign::CENTER_RIGHT, buf);
+
+        std::string line1 = mtitle.empty() ? std::string("Nothing playing") : mtitle;
+        it.print(20, 646, id(f_label), INK, TextAlign::CENTER_LEFT, fit(line1, id(f_label), 440).c_str());
+        if (!martist.empty()) {
+          it.print(20, 678, id(f_body), INK, TextAlign::CENTER_LEFT, fit(martist, id(f_body), 440).c_str());
+        }
+
+        // Same [ ][ ][ ] three-card row as blinds/thermostat: vol- | play/pause | vol+
+        card(16, 700, 140, 88, false);
+        card(170, 700, 140, 88, playing);
+        card(324, 700, 140, 88, false);
+
+        int y = 744;
+        // volume down (minus), left card
+        it.filled_rectangle(58, y - 3, 40, 6, INK);
+        // play / pause, middle card
+        Color pf = playing ? PAPER : INK;
+        if (playing) {
+          it.filled_rectangle(226, y - 18, 12, 36, pf);
+          it.filled_rectangle(250, y - 18, 12, 36, pf);
+        } else {
+          it.filled_triangle(226, y - 20, 226, y + 20, 262, y, pf);
+        }
+        // volume up (plus), right card
+        it.filled_rectangle(374, y - 3, 40, 6, INK);
+        it.filled_rectangle(390, y - 19, 6, 38, INK);
+      }
+
+# -----------------------------------------------------------------------------
+#  Redraw dispatcher - the only thing that ever calls component.update on
+#  the display. Every trigger elsewhere just bumps ui_version; this is what
+#  coalesces triggers landing close together into a single real refresh,
+#  instead of each one firing its own component.update() and colliding with
+#  whichever one is still mid-refresh ("Display already in state X" in logs).
+# -----------------------------------------------------------------------------
+interval:
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(ui_version) != id(drawn_version) &&
+                     (millis() - id(last_draw_ms)) > (uint32_t) ${refresh_min_gap_ms};
+          then:
+            - component.update: epaper_display
+
+# -----------------------------------------------------------------------------
+#  Touch (GT911 on its own I2C bus)
+# -----------------------------------------------------------------------------
+touchscreen:
+  - platform: gt911
+    id: sticky_touch
+    i2c_id: bus_touch
+    interrupt_pin: GPIO21
+    reset_pin: GPIO41
+    display: epaper_display
+    transform:
+      swap_xy: ${touch_swap_xy}
+      mirror_x: ${touch_mirror_x}
+      mirror_y: ${touch_mirror_y}
+    on_touch:
+      - if:
+          condition:
+            lambda: 'return ${touch_debug};'
+          then:
+            - logger.log:
+                format: "touch x=%d y=%d (raw %d,%d)"
+                args: ["touch.x", "touch.y", "touch.x_raw", "touch.y_raw"]
+                level: INFO    # logger.log defaults to DEBUG, which your
+                                # global "logger: level: INFO" was silently
+                                # filtering out - that's why no touch
+                                # coordinates ever showed up in past logs
+
+binary_sensor:
+  # Any tap anywhere counts as activity and resets the sleep timer, even if
+  # it misses every button below (e.g. while still calibrating touch mapping).
+  - platform: touchscreen
+    name: "Touch Anywhere"
+    internal: true
+    x_min: 0
+    x_max: 480
+    y_min: 0
+    y_max: 800
+    on_press:
+      then:
+        - script.execute: user_activity
+
+  # GPIO4 is also the esp32_ext1_wakeup pin (deep_sleep section above), but
+  # that config only matters at the instant the chip enters deep sleep - it
+  # gives the button NO function while the device is already awake. This
+  # gives it one: a manual force-redraw, and a diagnostic - if a firm press
+  # does nothing at all once flashed, the device is not currently
+  # awake/reachable (points at deep sleep, not a display bug, since
+  # e-paper keeps showing its last frame while powered off).
+  - platform: gpio
+    name: "Power Button"
+    pin:
+      number: GPIO4
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true    # shared with the ext1 wakeup pin above
+    internal: true
+    on_press:
+      then:
+        - script.execute: user_activity
+        - lambda: 'id(ui_version)++;'   # forces a redraw even if nothing changed
+
+  # ---- Lamp ----
+  - platform: touchscreen
+    name: "Touch Lamp"
+    internal: true
+    x_min: 16
+    x_max: 464
+    y_min: 76
+    y_max: 192
+    on_press:
+      then:
+        - script.execute: user_activity
+        - homeassistant.action:
+            action: light.toggle
+            data:
+              entity_id: ${light_entity}
+
+  # ---- Blinds: [v] close, [ ] stop, [^] open ----
+  - platform: touchscreen
+    name: "Touch Blinds Down"
+    internal: true
+    x_min: 16
+    x_max: 156
+    y_min: 232
+    y_max: 320
+    on_press:
+      then:
+        - script.execute: user_activity
+        - homeassistant.action:
+            action: cover.close_cover
+            data:
+              entity_id: ${cover_entity}
+  - platform: touchscreen
+    name: "Touch Blinds Stop"
+    internal: true
+    x_min: 170
+    x_max: 310
+    y_min: 232
+    y_max: 320
+    on_press:
+      then:
+        - script.execute: user_activity
+        - homeassistant.action:
+            action: cover.stop_cover
+            data:
+              entity_id: ${cover_entity}
+  - platform: touchscreen
+    name: "Touch Blinds Up"
+    internal: true
+    x_min: 324
+    x_max: 464
+    y_min: 232
+    y_max: 320
+    on_press:
+      then:
+        - script.execute: user_activity
+        - homeassistant.action:
+            action: cover.open_cover
+            data:
+              entity_id: ${cover_entity}
+
+  # ---- Thermostat: [v] setpoint [^], same row as blinds ----
+  - platform: touchscreen
+    name: "Touch Temp Down"
+    internal: true
+    x_min: 16
+    x_max: 156
+    y_min: 360
+    y_max: 448
+    on_press:
+      then:
+        - script.execute: user_activity
+        - lambda: |-
+            float base = std::isnan(id(target_temp)) ? 70.0f : id(target_temp);
+            float t = base - ${temp_step};
+            if (t < ${temp_min}) t = ${temp_min};
+            id(target_temp) = t;
+            id(temp_pending) = true;
+        - lambda: 'id(ui_version)++;'
+        - script.execute: send_setpoint
+  - platform: touchscreen
+    name: "Touch Temp Up"
+    internal: true
+    x_min: 324
+    x_max: 464
+    y_min: 360
+    y_max: 448
+    on_press:
+      then:
+        - script.execute: user_activity
+        - lambda: |-
+            float base = std::isnan(id(target_temp)) ? 70.0f : id(target_temp);
+            float t = base + ${temp_step};
+            if (t > ${temp_max}) t = ${temp_max};
+            id(target_temp) = t;
+            id(temp_pending) = true;
+        - lambda: 'id(ui_version)++;'
+        - script.execute: send_setpoint
+
+  # ---- Music: [-] [play/pause] [+] - no skip forward/back ----
+  - platform: touchscreen
+    name: "Touch Volume Down"
+    internal: true
+    x_min: 16
+    x_max: 156
+    y_min: 700
+    y_max: 788
+    on_press:
+      then:
+        - script.execute: user_activity
+        - lambda: |-
+            float base = std::isnan(id(target_vol)) ? 20.0f : id(target_vol);
+            float v = base - ${volume_step};
+            if (v < 0) v = 0;
+            id(target_vol) = v;
+            id(vol_pending) = true;
+        - lambda: 'id(ui_version)++;'
+        - script.execute: send_volume
+  - platform: touchscreen
+    name: "Touch Play Pause"
+    internal: true
+    x_min: 170
+    x_max: 310
+    y_min: 700
+    y_max: 788
+    on_press:
+      then:
+        - script.execute: user_activity
+        - homeassistant.action:
+            action: media_player.media_play_pause
+            data:
+              entity_id: ${media_entity}
+  - platform: touchscreen
+    name: "Touch Volume Up"
+    internal: true
+    x_min: 324
+    x_max: 464
+    y_min: 700
+    y_max: 788
+    on_press:
+      then:
+        - script.execute: user_activity
+        - lambda: |-
+            float base = std::isnan(id(target_vol)) ? 20.0f : id(target_vol);
+            float v = base + ${volume_step};
+            if (v > 100) v = 100;
+            id(target_vol) = v;
+            id(vol_pending) = true;
+        - lambda: 'id(ui_version)++;'
+        - script.execute: send_volume
+
+# =============================================================================
+#  First-flash calibration
+#  1. Flash over USB-C, open the log (esphome logs sticky-bedroom.yaml).
+#  2. Screen upside down?  Set display_rotation to 270.
+#  3. Tap the top-left corner of the screen and read "touch x= y=":
+#       ~0,~0      -> correct
+#       ~480,~0    -> touch_mirror_x: "true"
+#       ~0,~800    -> touch_mirror_y: "true"
+#       x runs to ~800 -> touch_swap_xy: "true", then re-check the corners
+#  4. Text mirrored?  Add under display: transform: {mirror_x: true, mirror_y: false}
+# =============================================================================
